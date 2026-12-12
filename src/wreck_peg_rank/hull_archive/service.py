@@ -16,6 +16,7 @@ from .contracts import (
     ArchiveSnapshot,
     BatchConflictError,
     BatchReceipt,
+    EpochBindingRecord,
     OptimisticLockError,
     RuleEpochRecord,
     ShardLedgerEntry,
@@ -40,6 +41,10 @@ CREATE TABLE IF NOT EXISTS shard_ledger (
     seq_id INTEGER PRIMARY KEY AUTOINCREMENT, shard_id TEXT UNIQUE NOT NULL, batch_id TEXT NOT NULL,
     rule_epoch TEXT NOT NULL, status TEXT NOT NULL, pre_weights_json TEXT NOT NULL,
     records_json TEXT NOT NULL, retract_reason TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS epoch_bindings (
+    rule_epoch TEXT PRIMARY KEY, calibration_epoch TEXT NOT NULL,
+    decision TEXT NOT NULL, created_at TEXT NOT NULL
 );
 """
 
@@ -107,6 +112,25 @@ class HullArchiveStore:
         with self._lock:
             row = self._conn.execute("SELECT * FROM rule_epochs WHERE rule_epoch = ?", (rule_epoch,)).fetchone()
         return self._row_to_rule(row) if row else None
+
+    def get_epoch_binding(self, rule_epoch: str) -> EpochBindingRecord | None:
+        """Fetch the persisted calibration binding ruling for a rule epoch, if any."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM epoch_bindings WHERE rule_epoch = ?", (rule_epoch,)).fetchone()
+        return self._row_to_binding(row) if row else None
+
+    def record_epoch_binding(self, rule_epoch: str, calibration_epoch: str, decision: str) -> EpochBindingRecord:
+        """Persist the first calibration binding ruling; later attempts never overwrite it."""
+        now = _utc_now()
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO epoch_bindings VALUES (?, ?, ?, ?)",
+                    (rule_epoch, calibration_epoch, decision, now),
+                )
+            row = self._conn.execute("SELECT * FROM epoch_bindings WHERE rule_epoch = ?", (rule_epoch,)).fetchone()
+        assert row is not None
+        return self._row_to_binding(row)
 
     def get_checkpoint(self, rule_epoch: str) -> WeightCheckpoint | None:
         with self._lock:
@@ -215,14 +239,21 @@ class HullArchiveStore:
             ckpts = [self._row_to_checkpoint(r) for r in self._conn.execute("SELECT * FROM weight_checkpoints ORDER BY rule_epoch ASC").fetchall()]
             active = tuple(str(r["shard_id"]) for r in self._conn.execute("SELECT shard_id FROM shard_ledger WHERE status='active' ORDER BY seq_id ASC").fetchall())
             retracted = tuple(str(r["shard_id"]) for r in self._conn.execute("SELECT shard_id FROM shard_ledger WHERE status='retracted' ORDER BY seq_id ASC").fetchall())
+            bindings = tuple(self._row_to_binding(r) for r in self._conn.execute("SELECT * FROM epoch_bindings ORDER BY rule_epoch ASC").fetchall())
             batch_count = int(self._conn.execute("SELECT COUNT(*) FROM batch_receipts").fetchone()[0])
-        return ArchiveSnapshot(self._journal_mode, tuple(rules), tuple(ckpts), active, retracted, batch_count)
+        return ArchiveSnapshot(self._journal_mode, tuple(rules), tuple(ckpts), active, retracted, batch_count, bindings)
 
     @staticmethod
     def _row_to_rule(row: sqlite3.Row) -> RuleEpochRecord:
         return RuleEpochRecord(
             str(row["rule_epoch"]), tuple(float(v) for v in json.loads(row["initial_weights_json"])),
             float(row["learning_rate"]), float(row["l2_penalty"]), float(row["max_grad_norm"]), str(row["created_at"]),
+        )
+
+    @staticmethod
+    def _row_to_binding(row: sqlite3.Row) -> EpochBindingRecord:
+        return EpochBindingRecord(
+            str(row["rule_epoch"]), str(row["calibration_epoch"]), str(row["decision"]), str(row["created_at"]),
         )
 
     @staticmethod

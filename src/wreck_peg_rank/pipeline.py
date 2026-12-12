@@ -9,10 +9,22 @@ from typing import Any, Sequence
 from wreck_peg_rank.conserve_audit.service import compare_rankings, verify_five_state_equivalence
 from wreck_peg_rank.decay_gate.contracts import DecayGatePolicy
 from wreck_peg_rank.decay_gate.service import apply_decay_gate, default_decay_gate_policy
-from wreck_peg_rank.hull_archive.contracts import ArchiveSnapshot, RuleEpochRecord, WeightCheckpoint
+from wreck_peg_rank.hull_archive.contracts import (
+    ArchiveSnapshot,
+    EpochBindingRecord,
+    RuleEpochRecord,
+    WeightCheckpoint,
+)
 from wreck_peg_rank.hull_archive.service import HullArchiveStore, compute_payload_digest
-from wreck_peg_rank.polymer_norm.service import build_epoch_norm_profile, normalize_batch
-from wreck_peg_rank.soak_ranker.contracts import RankerConfig
+from wreck_peg_rank.polymer_norm.contracts import PolymerNormProfile
+from wreck_peg_rank.polymer_norm.service import (
+    build_epoch_norm_profile,
+    default_calibration_epoch,
+    derive_inherited_profile,
+    has_configured_profile,
+    normalize_batch,
+)
+from wreck_peg_rank.soak_ranker.contracts import RankerConfig, RuleEpochMismatchError
 from wreck_peg_rank.soak_ranker.service import SoakRankerAccumulator, load_ranker_config, rank_gated_vectors
 from wreck_peg_rank.timber_intake.contracts import DesaltWindow, TimberPlanRecord
 from wreck_peg_rank.timber_intake.service import (
@@ -40,6 +52,7 @@ class WreckPegPipeline:
                 self.store.register_rule_epoch(load_ranker_config(epoch))
             except KeyError:
                 continue
+            self._ensure_epoch_binding(epoch)
 
     def close(self) -> None:
         self.store.close()
@@ -49,7 +62,9 @@ class WreckPegPipeline:
         learning_rate: float = 0.08, l2_penalty: float = 0.015, max_grad_norm: float = 1.5,
     ) -> RuleEpochRecord:
         cfg = RankerConfig(rule_epoch, tuple(float(w) for w in initial_weights), float(learning_rate), float(l2_penalty), float(max_grad_norm))
-        return self.store.register_rule_epoch(cfg)
+        record = self.store.register_rule_epoch(cfg)
+        self._ensure_epoch_binding(rule_epoch)
+        return record
 
     def _resolve_epoch_config(self, rule_epoch: str) -> RankerConfig:
         stored = self.store.get_rule_epoch(rule_epoch)
@@ -59,11 +74,27 @@ class WreckPegPipeline:
         self.store.register_rule_epoch(cfg)
         return cfg
 
-    def _resolve_norm_profile(self, rule_epoch: str):
+    def _ensure_epoch_binding(self, rule_epoch: str) -> EpochBindingRecord:
+        """Decide and persist the calibration binding ruling; the first ruling always sticks."""
+        existing = self.store.get_epoch_binding(rule_epoch)
+        if existing is not None:
+            return existing
+        if has_configured_profile(rule_epoch):
+            calibration_epoch, decision = rule_epoch, "self_calibrated"
+        else:
+            calibration_epoch, decision = default_calibration_epoch(), "inherit_baseline"
+        return self.store.record_epoch_binding(rule_epoch, calibration_epoch, decision)
+
+    def _resolve_norm_profile(self, rule_epoch: str) -> PolymerNormProfile:
+        """Resolve the normalization profile under the persisted epoch binding ruling."""
+        binding = self._ensure_epoch_binding(rule_epoch)
         try:
-            return build_epoch_norm_profile(rule_epoch)
+            bound = build_epoch_norm_profile(binding.calibration_epoch)
         except KeyError:
-            return build_epoch_norm_profile("peg-v2.1")
+            bound = build_epoch_norm_profile(default_calibration_epoch())
+        if bound.rule_epoch == rule_epoch:
+            return bound
+        return derive_inherited_profile(rule_epoch, bound)
 
     def process_batch(
         self, batch_id: str, raw_records: Sequence[TimberPlanRecord | dict[str, Any]],
@@ -81,6 +112,15 @@ class WreckPegPipeline:
         existing = self.store.lookup_batch_receipt(batch_id, digest)
         if existing is not None:
             return dict(existing.response_payload, replayed=True)
+
+        foreign_epochs = sorted(
+            {rec.rule_epoch for rec in records if not rec.is_padding and rec.rule_epoch != rule_epoch}
+        )
+        if foreign_epochs:
+            raise RuleEpochMismatchError(
+                f"Batch {batch_id} rejected as a whole: mixes requested rule epoch '{rule_epoch}' "
+                f"with foreign generations {foreign_epochs}; checkpoint left untouched"
+            )
 
         cfg = self._resolve_epoch_config(rule_epoch)
         ckpt = self.store.get_checkpoint(rule_epoch)
@@ -111,9 +151,12 @@ class WreckPegPipeline:
         step_res = accumulator.finalize_step()
         post_ranked = rank_gated_vectors(all_gated, step_res.updated_weights, rule_epoch)
         consistency = compare_rankings(pre_ranked, post_ranked)
+        binding = self.store.get_epoch_binding(rule_epoch)
+        assert binding is not None
 
         response: dict[str, Any] = {
             "batch_id": batch_id, "shard_id": resolved_shard, "rule_epoch": rule_epoch, "replayed": False,
+            "norm_binding": {"calibration_epoch": binding.calibration_epoch, "decision": binding.decision},
             "intake": asdict(intake_summary), "normalization": norm_stats, "decay_gate": gate_stats,
             "step": {
                 "active_count": step_res.active_count, "total_weight": round(step_res.total_weight, 8),
@@ -127,7 +170,9 @@ class WreckPegPipeline:
             "ranked_plans": [item.to_dict() for item in post_ranked],
         }
         if verify_equivalence:
-            response["five_state_audit"] = verify_five_state_equivalence(records, rule_epoch, max(1, batch_size)).to_dict()
+            response["five_state_audit"] = verify_five_state_equivalence(
+                records, rule_epoch, max(1, batch_size), norm_profile=norm_profile, ranker_config=cfg,
+            ).to_dict()
 
         new_ckpt, receipt = self.store.commit_batch_transaction(
             batch_id, digest, rule_epoch, resolved_shard, ckpt.revision, ckpt.weights,
@@ -173,4 +218,5 @@ class WreckPegPipeline:
             "journal_mode": snap.journal_mode, "batch_count": snap.batch_count,
             "active_shards": list(snap.active_shards), "retracted_shards": list(snap.retracted_shards),
             "rule_epochs": [r.to_dict() for r in snap.rule_epochs], "checkpoints": [c.to_dict() for c in snap.checkpoints],
+            "epoch_bindings": [b.to_dict() for b in snap.epoch_bindings],
         }

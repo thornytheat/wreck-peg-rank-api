@@ -37,6 +37,24 @@ class RuleEpochRecord:
 
 
 @dataclass(frozen=True)
+class EpochBindingRecord:
+    """Persisted ruling binding a rule epoch to its calibration baseline."""
+
+    rule_epoch: str
+    calibration_epoch: str
+    decision: str
+    created_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_epoch": self.rule_epoch,
+            "calibration_epoch": self.calibration_epoch,
+            "decision": self.decision,
+            "created_at": self.created_at,
+        }
+
+
+@dataclass(frozen=True)
 class WeightCheckpoint:
     """Optimistically versioned weight snapshot for one rule epoch."""
 
@@ -96,3 +114,4 @@ class ArchiveSnapshot:
     active_shards: tuple[str, ...]
     retracted_shards: tuple[str, ...]
     batch_count: int
+    epoch_bindings: tuple[EpochBindingRecord, ...] = ()

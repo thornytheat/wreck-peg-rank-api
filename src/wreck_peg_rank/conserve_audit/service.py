@@ -83,11 +83,13 @@ def verify_five_state_equivalence(
     batch_size: int = 4,
     seed: int = 42,
     tolerance: float = 1e-11,
+    norm_profile=None,
+    ranker_config=None,
 ) -> FiveStateAuditReport:
     """Run identical input through single, micro-batch, full, shuffled, and sharded modes."""
-    norm_profile = build_epoch_norm_profile(rule_epoch)
+    norm_profile = norm_profile if norm_profile is not None else build_epoch_norm_profile(rule_epoch)
     gate_policy = default_decay_gate_policy()
-    ranker_cfg = load_ranker_config(rule_epoch)
+    ranker_cfg = ranker_config if ranker_config is not None else load_ranker_config(rule_epoch)
 
     def _prepare(raw_seq: Sequence[TimberPlanRecord]):
         masked, _ = clip_and_mask_batch(raw_seq)

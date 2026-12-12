@@ -3,7 +3,10 @@
 from .contracts import FEATURE_ORDER, NormalizedTimberVector, PolymerNormProfile, PolymerNormReport
 from .service import (
     build_epoch_norm_profile,
+    default_calibration_epoch,
+    derive_inherited_profile,
     fit_empirical_profile,
+    has_configured_profile,
     load_epoch_profiles,
     normalize_batch,
     normalize_record,
@@ -12,6 +15,7 @@ from .service import (
 
 __all__ = [
     "FEATURE_ORDER", "NormalizedTimberVector", "PolymerNormProfile", "PolymerNormReport",
-    "build_epoch_norm_profile", "fit_empirical_profile", "load_epoch_profiles",
+    "build_epoch_norm_profile", "default_calibration_epoch", "derive_inherited_profile",
+    "fit_empirical_profile", "has_configured_profile", "load_epoch_profiles",
     "normalize_batch", "normalize_record", "robust_scale_value",
 ]

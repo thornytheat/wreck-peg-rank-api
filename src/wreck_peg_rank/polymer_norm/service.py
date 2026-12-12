@@ -63,6 +63,32 @@ def build_epoch_norm_profile(rule_epoch: str) -> PolymerNormProfile:
     return profiles[rule_epoch]
 
 
+def has_configured_profile(rule_epoch: str) -> bool:
+    """Return True only when config JSON carries an independent calibration for the epoch."""
+    grades_cfg = _load_json("peg_grades.json")
+    return rule_epoch in grades_cfg.get("epoch_profiles", {})
+
+
+def default_calibration_epoch() -> str:
+    """Return the configured default calibration donor epoch (fallback 'peg-v2.1')."""
+    grades_cfg = _load_json("peg_grades.json")
+    return str(grades_cfg.get("default_rule_epoch", "peg-v2.1"))
+
+
+def derive_inherited_profile(rule_epoch: str, donor: PolymerNormProfile) -> PolymerNormProfile:
+    """Bind a donor calibration baseline to a new rule epoch, keeping the epoch's own identity."""
+    return PolymerNormProfile(
+        rule_epoch=rule_epoch,
+        feature_order=donor.feature_order,
+        means=dict(donor.means),
+        scales=dict(donor.scales),
+        sentinels=donor.sentinels,
+        zero_var_eps=donor.zero_var_eps,
+        extreme_threshold=donor.extreme_threshold,
+        max_abs_scaled=donor.max_abs_scaled,
+    )
+
+
 def _is_sentinel_or_missing(value: float | None, sentinels: tuple[float, ...]) -> bool:
     if value is None or not math.isfinite(value):
         return True
